@@ -11,6 +11,8 @@
     <string name="squishy_notiz">Notiz</string>
     <string name="squishy_notiz_menu">Notiz …</string>
     <string name="squishy_einrichten">Person und Ordner ändern …</string>
+    <string name="squishy_cover_diagnose">Cover-Diagnose schreiben</string>
+    <string name="squishy_cover_diagnose_ok">Gespeichert: feedback/%1$s</string>
     <string name="squishy_zurueckgenommen">Zurückgenommen</string>
     <string name="squishy_zuruecknehmen">Bewertung zurücknehmen</string>
     <string name="squishy_person">Wer hört? (z. B. malte)</string>

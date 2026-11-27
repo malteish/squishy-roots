@@ -80,10 +80,12 @@ object MiscUtils {
         try {
             val files = songFolder.listFiles() ?: return null
             for (file in files) {
-                if (file.extension !in ALLOWED_EXT)
+                // Squishy: Cover.JPG counts too
+                val extension = file.extension.lowercase()
+                if (extension !in ALLOWED_EXT)
                     continue
                 var score = 1
-                when (file.extension) {
+                when (extension) {
                     "jpg" -> score += 3
                     "png" -> score += 2
                     "jpeg" -> score += 1

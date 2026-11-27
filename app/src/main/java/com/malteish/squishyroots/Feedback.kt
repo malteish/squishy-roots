@@ -289,6 +289,7 @@ object Feedback {
                 record(activity, item, listTitle, null, null, text, quelle, onDone)
             }
             R.id.squishy_einrichten -> setup(activity, force = true) {}
+            R.id.squishy_cover_diagnose -> coverReport(activity)
             else -> return false
         }
         return true
@@ -765,6 +766,25 @@ object Feedback {
     private fun folder(context: Context): Folder =
         prefs!!.getString(KEY_DIR, null)?.let { Folder.Direct(File(it)) }
             ?: Folder.Saf(context.contentResolver, Uri.parse(prefs!!.getString(KEY_TREE, null)!!))
+
+    /** Hängt die Cover-Diagnose ([CoverThumbs.report]) an `feedback/cover-diagnose-<person>.txt` an. */
+    private fun coverReport(activity: MainActivity) {
+        setup(activity, force = false) {
+            val name = "cover-diagnose-${prefs!!.getString(KEY_PERSON, null)}.txt"
+            activity.lifecycleScope.launch {
+                val error = withContext(Dispatchers.IO) {
+                    runCatching {
+                        folder(activity).appendFeedback(name,
+                            CoverThumbs.report(activity, now()).toByteArray())
+                    }.exceptionOrNull()
+                }
+                Toast.makeText(activity, if (error == null)
+                    activity.getString(R.string.squishy_cover_diagnose_ok, name)
+                else activity.getString(R.string.squishy_fehler, error.message),
+                    Toast.LENGTH_LONG).show()
+            }
+        }
+    }
 
     private fun hasAllFiles() =
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()

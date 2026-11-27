@@ -9,4 +9,5 @@
     <item android:id="@+id/squishy_zuruecknehmen" android:title="@string/squishy_zuruecknehmen" />
     <item android:id="@+id/squishy_notiz" android:title="@string/squishy_notiz_menu" />
     <item android:id="@+id/squishy_einrichten" android:title="@string/squishy_einrichten" />
+    <item android:id="@+id/squishy_cover_diagnose" android:title="@string/squishy_cover_diagnose" />
 </menu>

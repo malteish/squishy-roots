@@ -31,6 +31,7 @@ import android.os.OperationCanceledException
 import android.provider.MediaStore
 import androidx.core.net.toUri
 import androidx.media3.common.util.Log
+import com.malteish.squishyroots.CoverThumbs
 import coil3.ImageLoader
 import coil3.Uri
 import coil3.decode.ContentMetadata
@@ -65,6 +66,7 @@ import org.nift4.mediastorecompat.MediaStoreCompat
 import org.nift4.mediastorecompat.StorageManagerCompat
 import uk.akane.libphonograph.utils.MiscUtils
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.util.Locale
 import kotlin.math.min
@@ -231,11 +233,12 @@ object CoilArtPipeline {
     }
 
     /**
-     * @param fallback Squishy: if the system can't make a thumbnail for this song (Samsung,
-     * Android 13 ignores cover.jpg next to the audio file), look for the cover ourselves.
+     * @param songId Squishy: set if [uri] is a song. Its list cover then comes from the app's own
+     * lookup and thumbnail cache ([CoverThumbs]), the system thumbnail is only the last source.
+     * @param songFile the song's file, only set for trusted data.
      */
-    data class LoadThumbnailData(val uri: android.net.Uri,
-                                 val fallback: LoadAudioCoverData? = null)
+    data class LoadThumbnailData(val uri: android.net.Uri, val songId: Long? = null,
+                                 val songFile: File? = null)
 
     class ThumbnailMapper : Mapper<Uri, LoadThumbnailData> {
         override fun map(data: Uri, options: Options): LoadThumbnailData? {
@@ -246,10 +249,9 @@ object CoilArtPipeline {
                 LoadThumbnailData(ContentUris.withAppendedId(
                     MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
                     data.pathSegments[1].toLong()),
-                    LoadAudioCoverData(data.pathSegments[1].toLong(),
-                        // Security: query parameters are removed before album art provider uses Uri
-                        data.toAndroidUri().getQueryParameter("songFile")
-                            ?.let { File(it) }, systemTried = true))
+                    data.pathSegments[1].toLong(),
+                    // Security: query parameters are removed before album art provider uses Uri
+                    data.toAndroidUri().getQueryParameter("songFile")?.let { File(it) })
             } else null
         }
     }
@@ -267,14 +269,8 @@ object CoilArtPipeline {
             imageLoader: ImageLoader
         ): Fetcher {
             return Fetcher {
-                val afd = try {
-                    openThumbnail(data, options)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    if (data.fallback == null) throw e
-                    return@Fetcher continueFetchingOrFail(data.fallback, options, imageLoader)
-                }
+                if (data.songId != null) return@Fetcher songThumbnail(data, options)
+                val afd = openThumbnail(data, options)
 
                 return@Fetcher SourceFetchResult(
                     source = ImageSource(
@@ -307,13 +303,87 @@ object CoilArtPipeline {
                 })
             return checkNotNull(afd) { "Unable to open '${data.uri}' as thumbnail." }
         }
+
+        /**
+         * Squishy: list cover of a song. Sources in order: picture embedded in the audio file,
+         * image file in the song's folder, system thumbnail. Results and misses are remembered.
+         */
+        private suspend fun songThumbnail(data: LoadThumbnailData, options: Options): FetchResult {
+            val context = options.context
+            // We shouldn't trust the uri wrt path of song (see SongCoverFetcherFactory).
+            val file = data.songFile ?: try {
+                getFileFor(context, data.uri)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+            val song = "${data.songId}|${file?.path}|${file?.lastModified()}|${file?.length()}"
+            val folder = file?.parentFile
+            val seen = "${folder?.path}|${folder?.lastModified()}|${CoverThumbs.access(context)}"
+            val sources = ArrayList<CoverThumbs.Source>(3)
+            sources += CoverThumbs.Source("eingebettet", "e|$song") {
+                try {
+                    embeddedPicture(context, data.uri, file)
+                } catch (e: RuntimeException) {
+                    throw CoverThumbs.NoCover("Audiodatei nicht lesbar: $e")
+                }
+            }
+            if (folder != null) sources += CoverThumbs.Source("ordner", "o|$seen") {
+                (MiscUtils.findBestCover(folder)
+                    ?: throw CoverThumbs.NoCover(CoverThumbs.describeFolder(folder))).readBytes()
+            }
+            sources += CoverThumbs.Source("system", "s|$song|$seen") {
+                try {
+                    openThumbnail(data, options).use { afd ->
+                        afd.createInputStream().use { it.readBytes() }
+                    }
+                } catch (e: FileNotFoundException) {
+                    throw CoverThumbs.NoCover("kein System-Vorschaubild: ${e.message}")
+                }
+            }
+            val thumb = CoverThumbs.find(CoverThumbs.dir(context), file?.path ?: data.uri.toString(),
+                sources, CoverThumbs::shrink) ?: throw NoAlbumArtException("No album art found")
+            return SourceFetchResult(
+                source = ImageSource(thumb.toOkioPath(), options.fileSystem),
+                mimeType = "image/jpeg",
+                dataSource = DataSource.DISK,
+            )
+        }
     }
 
     /**
-     * @param systemTried Squishy: the system thumbnail already failed, don't ask it again.
+     * Squishy: the picture embedded in the audio file, or null. Reads the file directly if
+     * possible, that saves a round trip to the MediaStore per list row.
      */
-    data class LoadAudioCoverData(val id: Long, val songFile: File?,
-                                  val systemTried: Boolean = false)
+    private fun embeddedPicture(context: Context, uri: android.net.Uri, file: File?): ByteArray? {
+        val retriever = MediaMetadataRetriever()
+        try {
+            if (file != null && file.canRead()) {
+                retriever.setDataSource(file.path)
+                return retriever.embeddedPicture
+            }
+            MediaStoreCompat.openAssetFileDescriptor(context, uri, "r")!!.use { afd ->
+                if (afd.declaredLength == AssetFileDescriptor.UNKNOWN_LENGTH &&
+                    afd.startOffset == 0L
+                )
+                    retriever.setDataSource(afd.fileDescriptor)
+                else
+                    retriever.setDataSource(
+                        afd.fileDescriptor, afd.startOffset,
+                        afd.length
+                    )
+                return retriever.embeddedPicture
+            }
+        } finally {
+            try {
+                retriever.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    data class LoadAudioCoverData(val id: Long, val songFile: File?)
 
     class AudioCoverKeyer : Keyer<LoadAudioCoverData> {
         override fun key(data: LoadAudioCoverData, options: Options): String {
@@ -343,38 +413,24 @@ object CoilArtPipeline {
             return Fetcher {
                 val uri = ContentUris.withAppendedId(MediaStore.Audio.Media
                     .EXTERNAL_CONTENT_URI, data.id)
-                MediaStoreCompat.openAssetFileDescriptor(options.context,
-                    uri, "r")!!.use { afd ->
-                    val retriever = MediaMetadataRetriever()
-                    try {
-                        if (afd.declaredLength == AssetFileDescriptor.UNKNOWN_LENGTH &&
-                            afd.startOffset == 0L
-                        )
-                            retriever.setDataSource(afd.fileDescriptor)
-                        else
-                            retriever.setDataSource(
-                                afd.fileDescriptor, afd.startOffset,
-                                afd.length
-                            )
-                        retriever.embeddedPicture?.let { raw ->
-                            return@Fetcher SourceFetchResult(
-                                source = ImageSource(
-                                    Buffer().write(raw),
-                                    options.fileSystem,
-                                    metadata = null,
-                                ),
-                                mimeType = null,
-                                dataSource = DataSource.DISK,
-                            )
-                        }
-                    } catch (e: RuntimeException) {
-                        throw IOException("Failed to create thumbnail", e)
-                    } finally {
-                        try {
-                            retriever.close()
-                        } catch (_: Exception) {
-                        }
-                    }
+                // Squishy: an audio file the retriever can't read must not end the search,
+                // the folder may still have a cover.
+                val raw = try {
+                    embeddedPicture(options.context, uri, data.songFile)
+                } catch (e: RuntimeException) {
+                    Log.w("CoilArtPipeline", "embedded picture of $uri: $e")
+                    null
+                }
+                if (raw != null) {
+                    return@Fetcher SourceFetchResult(
+                        source = ImageSource(
+                            Buffer().write(raw),
+                            options.fileSystem,
+                            metadata = null,
+                        ),
+                        mimeType = null,
+                        dataSource = DataSource.DISK,
+                    )
                 }
                 // We shouldn't trust the uri wrt path of song, otherwise this provider could be
                 // misused to get image files from any folder. So do a query here
@@ -392,7 +448,6 @@ object CoilArtPipeline {
                 // (v0.9.2 lost covers when the image permission was granted and the MediaStore
                 // image query came back empty).
                 val systemThumbnail = suspend {
-                    if (data.systemTried) throw NoAlbumArtException("No album art found")
                     continueFetchingOrFail(LoadThumbnailData(uri), options, imageLoader)
                 }
                 if (file == null || (hasScopedStorageWithMediaTypes() &&

@@ -1,6 +1,7 @@
 name: CI
 
 # Bei jedem Push: Kotlin übersetzen und Unit-Tests (Robolectric) laufen lassen.
+# Lokal wird nicht gebaut; dies ist die einzige Prüfung.
 
 on:
   push:
@@ -32,8 +33,10 @@ jobs:
             --tests 'org.akanework.gramophone.PauseableFlowsTest'
 
       - name: Test reports
-        if: failure()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: test-reports
-          path: app/build/reports/tests/
+          path: |
+            app/build/reports/tests/
+            app/build/test-results/
